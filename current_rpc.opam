@@ -47,6 +47,7 @@ depends: [
   "capnp-rpc" {>= "1.2.3" & < "2.0"}
   "capnp-rpc-lwt" {>= "1.2.3" & < "2.0"}
   "capnp-rpc-unix" {>= "1.2.3" & < "2.0"}
+  "cmdliner" {>= "1.1.0"}
   "fmt" {>= "0.8.9"}
   "fpath"
   "logs" {>= "0.7.0"}
@@ -54,6 +55,7 @@ depends: [
   "prometheus-app" {>= "2.0"}
   "result" {>= "1.5"}
   "stdint" {>= "0.7.0"}
+  "uri" {>= "4.0.0"}
   "alcotest" {with-test}
   "alcotest-lwt" {with-test}
   "odoc" {with-doc}
