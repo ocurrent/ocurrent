@@ -143,7 +143,9 @@ let exec ?cwd ?(stdin="") ?(pp_cmd = pp_cmd) ?pp_error_command ?env ~cancellable
   add_shutdown_hooks ~cancellable ~job ~cmd proc >>= fun () ->
   send_to proc#stdin stdin >>= fun stdin_result ->
   copy_thread >>= fun () -> (* Ensure all data has been copied before returning *)
-  proc#status >|= fun status ->
+  (* [close], not [status]: it also closes our ends of the pipes, which would
+     otherwise stay open until the GC finalises the channels. *)
+  proc#close >|= fun status ->
   match check_status pp_error_command cmd status with
   | Ok () -> stdin_result
   | Error _ as e -> e
@@ -160,7 +162,9 @@ let check_output ?cwd ?(stdin="") ?(pp_cmd = pp_cmd) ?pp_error_command ~cancella
   send_to proc#stdin stdin >>= fun stdin_result ->
   reader >>= fun stdout ->
   copy_thread >>= fun () -> (* Ensure all data has been copied before returning *)
-  proc#status >|= fun status ->
+  (* [close], not [status]: it also closes our ends of the pipes, which would
+     otherwise stay open until the GC finalises the channels. *)
+  proc#close >|= fun status ->
   match check_status pp_error_command cmd status with
   | Error _ as e -> e
   | Ok () ->

@@ -43,6 +43,41 @@ let output _switch () =
                                  out2\n" (read path);
   Lwt.return_unit
 
+(* Each call must close our ends of the child's pipes before returning, not
+   leave them for the GC: a burst of jobs can otherwise run out of fds. *)
+let no_fd_leak _switch () =
+  let count_fds () = Array.length (Sys.readdir "/dev/fd") in
+  (* Needs a /dev/fd listing every open fd (Linux, macOS).  Windows has none,
+     and FreeBSD's shows only 0-2 unless fdescfs is mounted. *)
+  let measurable =
+    Sys.file_exists "/dev/fd" &&
+    let fd = Unix.dup Unix.stdin in
+    let n = count_fds () in
+    Unix.close fd;
+    n > count_fds ()
+  in
+  if not measurable then (
+    Logs.info (fun f -> f "no_fd_leak: /dev/fd cannot count open fds here; skipping");
+    Lwt.return_unit
+  ) else
+  let switch = Current.Switch.create ~label:"no_fd_leak" () in
+  let config = Current.Config.v () in
+  let job = Job.create ~switch ~label:"no_fd_leak" ~config () in
+  let cmd = ("", [| "sh"; "-c"; "echo out; echo >&2 err" |]) in
+  let failing = ("", [| "sh"; "-c"; "echo out; echo >&2 err; exit 1" |]) in
+  let rec repeat n f = if n = 0 then Lwt.return_unit else f () >>= fun () -> repeat (n - 1) f in
+  let before = count_fds () in
+  repeat 10 (fun () ->
+      Current.Process.exec ~cancellable:true ~job cmd >>!= fun () ->
+      Current.Process.check_output ~cancellable:true ~job cmd >>!= fun _ ->
+      Current.Process.exec ~cancellable:true ~job failing >>= fun _ ->
+      Current.Process.check_output ~cancellable:true ~job failing >|= fun _ -> ()
+    ) >>= fun () ->
+  let after = count_fds () in
+  Current.Switch.turn_off switch >>= fun () ->
+  Alcotest.(check int) "Open fds" before after;
+  Lwt.return_unit
+
 let pp_cmd ppf (v, args) =
   let remove_token s = 
     match Astring.String.cut ~sep:":" s with
@@ -149,6 +184,7 @@ let tests =
   [
     Driver.test_case_gc "streams" streams;
     Driver.test_case_gc "output" output;
+    Driver.test_case_gc "no_fd_leak" no_fd_leak;
     Driver.test_case_gc "pp_cmd" pp_command;
     Driver.test_case_gc "cancel" cancel;
     Driver.test_case_gc "pool" pool;
