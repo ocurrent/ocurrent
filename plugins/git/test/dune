@@ -4,5 +4,12 @@
 
 (test
  (name git_test)
+ (modules git_test)
  (package current_git)
  (libraries alcotest alcotest-lwt current current_git lwt))
+
+(test
+ (name retry_test)
+ (modules retry_test)
+ (package current_git)
+ (libraries alcotest alcotest-lwt current current_git fmt lwt lwt.unix))
