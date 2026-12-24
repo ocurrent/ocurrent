@@ -24,6 +24,20 @@ module Fetch = struct
 
   let id = "git-fetch"
 
+  (* GitHub can announce a commit before the ref we fetch it from has been
+     created or updated, so a fetch that doesn't produce the commit is retried
+     after each of these delays (in seconds). *)
+  let retry_delays = [2.; 4.; 8.; 16.; 30.]
+
+  (* Sleep for [delay], or return an error at once if [job] is cancelled. *)
+  let sleep ~job delay =
+    let cancelled, set_cancelled = Lwt.wait () in
+    let on_cancel _ = Lwt.wakeup_later set_cancelled (); Lwt.return_unit in
+    Current.Job.with_handler job ~on_cancel (fun () ->
+        Lwt.pick [!Current.Job.sleep delay; cancelled]
+      ) >|= fun () ->
+    Current.Job.cancelled_state job
+
   let build { token } job key =
     let { Commit_id.repo = remote_repo; gref; hash = _ } = key in
     let env = Option.map make_auth_env token in
@@ -32,38 +46,65 @@ module Fetch = struct
       else Current.Level.Mostly_harmless
     in
     Current.Job.start job ~level >>= fun () ->
-    Lwt_mutex.with_lock (Clone.repo_lock remote_repo) @@ fun () ->
     let local_repo = Cmd.local_copy remote_repo in
-    (* Ensure we have a local clone of the repository. *)
-    begin
-      if Cmd.dir_exists local_repo then Lwt.return (Ok ())
-      else Cmd.git_clone ~cancellable:true ~job ?env ~src:remote_repo local_repo
-    end >>!= fun () ->
     let commit = { Commit.repo = local_repo; id = key } in
-    (* Fetch the commit (if missing). *)
-    begin
-      Commit.check_cached ~cancellable:false ~job commit >>= function
-      | Ok () -> Lwt.return (Ok ())
-      | Error _ -> Cmd.git_fetch ~cancellable:true ~job ?env ~recurse_submodules:false ~src:remote_repo ~dst:local_repo gref
-    end >>!= fun () ->
-    (* Check we got the commit we wanted. *)
-    Commit.check_cached ~cancellable:false ~job commit >>!= fun () ->
-    (* Get any submodules too.
-       "sync" is needed to handle repositories moving.
-       "deinit" is needed to handle submodules being removed.
-       Note:
-       This could cause trouble if we cancel during the "submodule update --init" step, leaving some
-       submodules uninitialised. Then, the "submodule sync" for the next fetch won't do anything
-       and, if the submodule has moved, updating will fail. However, it should eventually recover as
-       the init step happens before the fetch so we'll make a little progress while failing. This is
-       rare enough that it's probably not worth trying to detect this and implementing a retry loop
-       here. What we really want is "submodule update --init --sync --recursive --prune", but Git
-       doesn't offer that. *)
-    Cmd.git_reset_hard ~job ~repo:local_repo commit.id.hash >>!= fun () ->
-    Cmd.git_submodule_sync ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
-    Cmd.git_submodule_deinit ~force:true ~all:true ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
-    Cmd.git_submodule_update ~init:true ~cancellable:true ~fetch:true ~job ~repo:local_repo >>!= fun () ->
-    Lwt.return @@ Ok commit
+    (* Make one attempt to get the commit into the local clone.
+       [Error (`Retry e)] means that the remote didn't provide it. *)
+    let fetch_commit () =
+      (* Ensure we have a local clone of the repository. *)
+      begin
+        if Cmd.dir_exists local_repo then Lwt.return (Ok ())
+        else Cmd.git_clone ~cancellable:true ~job ?env ~src:remote_repo local_repo
+      end >>= function
+      | Error e -> Lwt.return (Error (`Fatal e))
+      | Ok () ->
+        (* Fetch the commit (if missing). *)
+        Commit.check_cached ~cancellable:false ~job commit >>= function
+        | Ok () -> Lwt.return (Ok ())
+        | Error _ ->
+          begin
+            Cmd.git_fetch ~cancellable:true ~job ?env ~recurse_submodules:false ~src:remote_repo ~dst:local_repo gref >>!= fun () ->
+            (* Check we got the commit we wanted. *)
+            Commit.check_cached ~cancellable:false ~job commit
+          end >|= Result.map_error (fun e -> `Retry e)
+    in
+    let checkout () =
+      (* Get any submodules too.
+         "sync" is needed to handle repositories moving.
+         "deinit" is needed to handle submodules being removed.
+         Note:
+         This could cause trouble if we cancel during the "submodule update --init" step, leaving some
+         submodules uninitialised. Then, the "submodule sync" for the next fetch won't do anything
+         and, if the submodule has moved, updating will fail. However, it should eventually recover as
+         the init step happens before the fetch so we'll make a little progress while failing. This is
+         rare enough that it's probably not worth trying to detect this and implementing a retry loop
+         here. What we really want is "submodule update --init --sync --recursive --prune", but Git
+         doesn't offer that. *)
+      Cmd.git_reset_hard ~job ~repo:local_repo commit.id.hash >>!= fun () ->
+      Cmd.git_submodule_sync ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
+      Cmd.git_submodule_deinit ~force:true ~all:true ~cancellable:false ~job ~repo:local_repo >>!= fun () ->
+      Cmd.git_submodule_update ~init:true ~cancellable:true ~fetch:true ~job ~repo:local_repo >>!= fun () ->
+      Lwt.return @@ Ok commit
+    in
+    (* The lock is released between attempts, so that waiting for this commit
+       doesn't hold up other fetches from the same repository. *)
+    let rec attempt delays =
+      Lwt_mutex.with_lock (Clone.repo_lock remote_repo) (fun () ->
+          fetch_commit () >>= function
+          | Ok () -> checkout () >|= Result.map_error (fun e -> `Fatal e)
+          | Error _ as e -> Lwt.return e
+        ) >>= function
+      | Ok _ as ok -> Lwt.return ok
+      | Error (`Fatal e) -> Lwt.return (Error e)
+      | Error (`Retry e) ->
+        match delays, Current.Job.cancelled_state job with
+        | [], _ | _, Error _ -> Lwt.return (Error e)
+        | delay :: delays, Ok () ->
+          Current.Job.log job "Commit not available from remote yet; will retry in %.0fs" delay;
+          sleep ~job delay >>!= fun () ->
+          attempt delays
+    in
+    attempt retry_delays
 
   let pp f key = Fmt.pf f "git fetch %a" Key.pp key
 
